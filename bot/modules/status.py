@@ -1,0 +1,240 @@
+# This file is a part of Rovermltb (github.com/YOUR_USERNAME/Rovermltb)
+
+from psutil import cpu_percent, virtual_memory, disk_usage
+from time import time
+from asyncio import gather, iscoroutinefunction
+
+from pyrogram.errors import QueryIdInvalid
+
+from bot import (
+    bot_cache,
+    task_dict_lock,
+    status_dict,
+    task_dict,
+    bot_start_time,
+    intervals,
+    DOWNLOAD_DIR,
+)
+from bot.core.torrent_manager import TorrentManager
+from bot.core.jdownloader_booter import jdownloader
+from bot.helper.ext_utils.bot_utils import new_task
+from bot.helper.ext_utils.status_utils import (
+    EngineStatus,
+    MirrorStatus,
+    get_readable_file_size,
+    get_readable_time,
+    speed_string_to_bytes,
+)
+from bot.helper.telegram_helper.bot_commands import BotCommands
+from bot.helper.themes import BotTheme
+from bot.helper.telegram_helper.message_utils import (
+    send_message,
+    delete_message,
+    auto_delete_message,
+    send_status_message,
+    update_status_message,
+    edit_message,
+)
+from bot.helper.telegram_helper.button_build import ButtonMaker
+
+
+@new_task
+async def task_status(_, message):
+    async with task_dict_lock:
+        count = len(task_dict)
+    if count == 0:
+        currentTime = get_readable_time(time() - bot_start_time)
+        free = get_readable_file_size(disk_usage(DOWNLOAD_DIR).free)
+        msg = BotTheme(
+            "NO_ACTIVE_DL",
+            cpu=cpu_percent(),
+            free=free,
+            free_p=round(100 - disk_usage(DOWNLOAD_DIR).percent, 1),
+            ram=virtual_memory().percent,
+            uptime=currentTime,
+        )
+        msg += f"\n\n • <b>NOTE:</b> <i>Each user can get status for his tasks by adding \"me\" or user_id like \"1234xxx\" after cmd: /{BotCommands.StatusCommand[0]} me or /{BotCommands.StatusCommand[1]} me</i>"
+        reply_message = await send_message(message, msg)
+        await auto_delete_message(message, reply_message)
+    else:
+        text = message.text.split()
+        if len(text) > 1:
+            if text[1] == "me":
+                sender = message.from_user or getattr(message, "sender_chat", None)
+                user_id = sender.id if sender is not None else 0
+            else:
+                try:
+                    user_id = int(text[1])
+                except (TypeError, ValueError):
+                    reply_message = await send_message(
+                        message,
+                        f"Usage: /{BotCommands.StatusCommand[0]} [me | <user_id>]",
+                    )
+                    await auto_delete_message(message, reply_message)
+                    return
+        else:
+            user_id = 0
+            sid = message.chat.id
+            if obj := intervals["status"].get(sid):
+                obj.cancel()
+                del intervals["status"][sid]
+        await send_status_message(message, user_id)
+        await delete_message(message)
+
+
+async def get_download_status(download):
+    eng = download.engine
+    speed = (
+        download.speed()
+        if eng.startswith(("Pyro", "yt-dlp", "RClone", "Google-API"))
+        else 0
+    )
+    return (
+        (
+            await download.status()
+            if iscoroutinefunction(download.status)
+            else download.status()
+        ),
+        speed,
+        eng,
+    )
+
+
+@new_task
+async def status_pages(_, query):
+    data = query.data.split()
+    key = int(data[1])
+    if data[2] == "ref":
+        user_id = query.from_user.id
+        bot_cache.setdefault("status_refresh", {})
+        if (
+            user_id in (refresh_status := bot_cache["status_refresh"])
+            and (time() - refresh_status[user_id]) < 7
+        ):
+            return await query.answer(
+                f"Already Refreshed! Try after {get_readable_time(7 - (time() - refresh_status[user_id]))}",
+                show_alert=True,
+            )
+        else:
+            refresh_status[user_id] = time()
+        await update_status_message(key, force=True)
+    elif data[2] in ["nex", "pre"]:
+        async with task_dict_lock:
+            if key in status_dict:
+                if data[2] == "nex":
+                    status_dict[key]["page_no"] += status_dict[key]["page_step"]
+                else:
+                    status_dict[key]["page_no"] -= status_dict[key]["page_step"]
+    elif data[2] == "ps":
+        if len(data) < 4:
+            return await query.answer("Malformed callback.", show_alert=True)
+        try:
+            step = int(data[3])
+        except (TypeError, ValueError):
+            return await query.answer("Invalid page step.", show_alert=True)
+        async with task_dict_lock:
+            if key in status_dict:
+                status_dict[key]["page_step"] = max(1, min(step, 50))
+    elif data[2] == "st":
+        async with task_dict_lock:
+            if key in status_dict:
+                status_dict[key]["status"] = data[3]
+        await update_status_message(key, force=True)
+    elif data[2] == "ov":
+        message = query.message
+        tasks = {
+            "Download": 0,
+            "Upload": 0,
+            "Seed": 0,
+            "Archive": 0,
+            "Extract": 0,
+            "Split": 0,
+            "QueueDl": 0,
+            "QueueUp": 0,
+            "Clone": 0,
+            "CheckUp": 0,
+            "Pause": 0,
+            "SamVid": 0,
+            "ConvertMedia": 0,
+            "FFmpeg": 0,
+        }
+        dl_speed = 0
+        up_speed = 0
+        seed_speed = 0
+
+        async with task_dict_lock:
+            status_results = await gather(
+                *(get_download_status(download) for download in task_dict.values())
+            )
+
+        eng_status = EngineStatus()
+        if any(
+            eng in (eng_status.STATUS_ARIA2, eng_status.STATUS_QBIT)
+            for _, __, eng in status_results
+        ):
+            dl_speed, seed_speed = await TorrentManager.overall_speed()
+
+        if any(eng == eng_status.STATUS_JD for _, __, eng in status_results):
+            if jdownloader.is_connected:
+                dl_speed += (
+                    await jdownloader.device.downloadcontroller.get_speed_in_bytes()
+                )
+
+        for status, speed, _ in status_results:
+            match status:
+                case MirrorStatus.STATUS_DOWNLOAD:
+                    tasks["Download"] += 1
+                    if speed:
+                        dl_speed += speed_string_to_bytes(speed)
+                case MirrorStatus.STATUS_UPLOAD:
+                    tasks["Upload"] += 1
+                    up_speed += speed_string_to_bytes(speed)
+                case MirrorStatus.STATUS_SEED:
+                    tasks["Seed"] += 1
+                case MirrorStatus.STATUS_ARCHIVE:
+                    tasks["Archive"] += 1
+                case MirrorStatus.STATUS_EXTRACT:
+                    tasks["Extract"] += 1
+                case MirrorStatus.STATUS_SPLIT:
+                    tasks["Split"] += 1
+                case MirrorStatus.STATUS_QUEUEDL:
+                    tasks["QueueDl"] += 1
+                case MirrorStatus.STATUS_QUEUEUP:
+                    tasks["QueueUp"] += 1
+                case MirrorStatus.STATUS_CLONE:
+                    tasks["Clone"] += 1
+                case MirrorStatus.STATUS_CHECK:
+                    tasks["CheckUp"] += 1
+                case MirrorStatus.STATUS_PAUSED:
+                    tasks["Pause"] += 1
+                case MirrorStatus.STATUS_SAMVID:
+                    tasks["SamVid"] += 1
+                case MirrorStatus.STATUS_CONVERT:
+                    tasks["ConvertMedia"] += 1
+                case MirrorStatus.STATUS_FFMPEG:
+                    tasks["FFmpeg"] += 1
+                case _:
+                    tasks["Download"] += 1
+
+        msg = f"""<blockquote><b><i>Tasks Overview</i></b></blockquote>
+
+ • <b>Download:</b> {tasks["Download"]} | <b>Upload:</b> {tasks["Upload"]}
+ • <b>Seed:</b> {tasks["Seed"]} | <b>Archive:</b> {tasks["Archive"]}
+ • <b>Extract:</b> {tasks["Extract"]} | <b>Split:</b> {tasks["Split"]}
+ • <b>QueueDL:</b> {tasks["QueueDl"]} | <b>QueueUP:</b> {tasks["QueueUp"]}
+ • <b>Clone:</b> {tasks["Clone"]} | <b>CheckUp:</b> {tasks["CheckUp"]}
+ • <b>Paused:</b> {tasks["Pause"]} | <b>SamVideo:</b> {tasks["SamVid"]}
+ • <b>Convert:</b> {tasks["ConvertMedia"]} | <b>FFmpeg:</b> {tasks["FFmpeg"]}
+
+ • <b>Total Download Speed:</b> {get_readable_file_size(dl_speed)}/s
+ • <b>Total Upload Speed:</b> {get_readable_file_size(up_speed)}/s
+ • <b>Total Seeding Speed:</b> {get_readable_file_size(seed_speed)}/s
+"""
+        button = ButtonMaker()
+        button.data_button("Back", f"status {data[1]} ref")
+        await edit_message(message, msg, button.build_menu())
+
+    try:
+        await query.answer()
+    except QueryIdInvalid:
+        pass
